@@ -20,14 +20,14 @@ def criterion(output, target, alpha, beta, num_classes, half_size, ignore_index,
         bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([1]).to(output.device))
         bceloss = bce(output, target)
         # diceloss = dice_loss(torch.sigmoid(output), target, multiclass=False, ignore_index=ignore_index)
-        skelloss = cal_sp_dice(torch.sigmoid(output), skel(torch.sigmoid(output)), target, skel(target), ignore_index)
+        skelloss = cal_sp_dice(torch.sigmoid(output), skel(torch.sigmoid(output)), target, skel(target), ignore_index=ignore_index)
 
     else:
         bce = nn.CrossEntropyLoss(weight=torch.as_tensor([1.0, 1.0], device=output.device))
         bceloss = bce(output, target)
         # diceloss = dice_loss(F.softmax(output, dim=1), target, multiclass=True, ignore_index=ignore_index)
         skelloss = cal_sp_dice(torch.softmax(output, dim=1), skel(torch.softmax(output, dim=1)), target, skel(target),
-                               ignore_index)
+                               ignore_index=ignore_index)
 
     if alpha == 0.0:
         loss = bceloss
@@ -47,14 +47,14 @@ def criterion_ssp(output, v, target, alpha, beta, num_classes, half_size, ignore
         bceloss = bce(output, target)
         # bceloss_v = bce(v, target)
         # l1loss = l1(skel(torch.sigmoid(v)), skel(target))
-        skelloss = cal_sp_dice(torch.sigmoid(v), skel(torch.sigmoid(v)), target, skel(target), ignore_index)
+        skelloss = cal_sp_dice(torch.sigmoid(v), skel(torch.sigmoid(v)), target, skel(target), ignore_index=ignore_index)
         # skelloss = cal_sp_dice(torch.sigmoid(output), skel(torch.sigmoid(output)), target, skel(target), ignore_index)
 
     else:
         bce = nn.CrossEntropyLoss(weight=torch.as_tensor([1.0, 1.0], device=output.device))
         bceloss = bce(output, target)
         skelloss = cal_sp_dice(torch.softmax(output, dim=1), skel(torch.softmax(output, dim=1)), target, skel(target),
-                               ignore_index)
+                               ignore_index=ignore_index)
 
     if alpha == 0.0:
         loss = bceloss

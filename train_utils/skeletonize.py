@@ -1,209 +1,217 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 class Skel_type(nn.Module):
-    """
-    Args:
-        'm': morphology (cvpr2021)
-        's': simple point (ours)
-        'b': gradient skel (ICCV2023)
-    Returns:
-        skeleton
-    """
-    def __init__(self, num_iter, device, num_classes, half_kersize=1, skel_type='m'):
-        super(Skel_type, self).__init__()
+    """Select a skeletonizer; extra options configure the CSP layer only."""
+
+    def __init__(self, num_iter, device, num_classes, half_kersize=1,
+                 skel_type='m', **simplepoint_options):
+        super().__init__()
         self.type = skel_type
-        if self.type == 'b':
-            self.model = skel_be(probabilistic=True, simple_point_detection='EulerCharacteristic', num_iter=num_iter)
-        elif self.type == 'm':
-            self.model = MorphLayer(device, num_classes, half_kersize, num_iter=num_iter)
-        elif self.type == 's':
-            self.model = SimplepointLayer(half_kersize, device, num_classes, num_iter=num_iter)
+        if skel_type == 's':
+            self.model = SimplepointLayer(
+                half_kersize, device, num_classes, num_iter,
+                **simplepoint_options)
+        elif skel_type == 'm':
+            if simplepoint_options:
+                raise TypeError('CSP options require skel_type="s".')
+            self.model = MorphLayer(device, num_classes, half_kersize,
+                                    num_iter=num_iter)
+        elif skel_type == 'b':
+            if simplepoint_options:
+                raise TypeError('CSP options require skel_type="s".')
+            self.model = skel_be(probabilistic=True,
+                                 simple_point_detection='EulerCharacteristic',
+                                 num_iter=num_iter)
+        else:
+            raise ValueError('skel_type must be "m", "s", or "b".')
 
     def forward(self, img):
-
-        if self.type == 'b':
-            skel = self.model(img)
-        elif self.type == 'm':
-            skel = self.model.skel(img)
-        elif self.type == 's':
-            skel = self.model(img)
-
-        return skel
+        return self.model.skel(img) if self.type == 'm' else self.model(img)
 
 
 class SimplepointLayer(nn.Module):
-    def __init__(self, half_size, device, num_classes, num_iter):
-        super(SimplepointLayer, self).__init__()
+    """CSP equations (3)-(4), using the paper's alpha=16, tau=.5, sigma=.2.
 
-        self.unfold = nn.Unfold(kernel_size=2 * half_size + 1, padding=half_size, stride=1)
-        self.device = device
+    Input is BCHW probabilities. For C > 1, channel zero is the background
+    of mutually exclusive softmax classes, as in the original implementation.
+    Independent multilabel channels must be passed separately.
+
+    ``alpha`` directly multiplies the difference minus tau; it is never squared.
+    Paper defaults are identical for all channel counts. Coordinates (x1,x2)
+    mean (row,column), so the four subfields are 00,10,01,11. Endpoints are
+    checked once per outer iteration, as in Algorithm 1.
+    Half/bfloat16 inputs use float32 arithmetic/output for loss stability.
+    Implementation convention: X={u>threshold}, m is the complete membership
+    indicator of N4^2(x, X^c), including each neighbor's own background label.
+    The PDF does not specify how X is obtained from a continuous image.
+    Optional topology_guard is an additional threshold safety mechanism;
+    it is OFF by default because it is not part of the paper's equation (3).
+    The smooth paper formula alone does not enforce exact binary invariance.
+    No straight-through estimator or custom backward is used.
+    """
+
+    _ring_positions = ((0, 0), (0, 1), (0, 2), (1, 2),
+                       (2, 2), (2, 1), (2, 0), (1, 0))
+    _subfields = ((0, 0), (1, 0), (0, 1), (1, 1))
+
+    def __init__(self, half_size, device, num_classes, num_iter=5, *,
+                 alpha=16.0, tau=0.5, sigma=0.2, threshold=0.5,
+                 recheck_endpoints=False, topology_guard=True):
+        super().__init__()
+        if half_size != 1:
+            raise ValueError('CSP simple points require a 3x3 neighborhood (half_size=1).')
+        if not isinstance(num_classes, int) or num_classes < 1:
+            raise ValueError('num_classes must be a positive integer.')
+        self._check_iterations(num_iter)
+        self.device = device  # Kept for compatibility; allocations follow input.
         self.num_class = num_classes
         self.num_iter = num_iter
-        self.morph = MorphLayer(device, num_classes, half_size)
+        self.alpha = float(16.0 if alpha is None else alpha)
+        self.tau = float(tau)
+        self.sigma = float(0.2 if sigma is None else sigma)
+        self.threshold = float(threshold)
+        self.recheck_endpoints = bool(recheck_endpoints)
+        self.topology_guard = bool(topology_guard)
+        if not math.isfinite(self.alpha) or self.alpha <= 0:
+            raise ValueError('alpha must be finite and positive.')
+        if not math.isfinite(self.sigma) or self.sigma <= 0:
+            raise ValueError('sigma must be finite and positive.')
+        if not 0 <= self.tau <= 1:
+            raise ValueError('tau must lie in [0, 1].')
+        if not 0 < self.threshold < 1:
+            raise ValueError('threshold must lie in (0, 1).')
+        self.unfold = nn.Unfold(kernel_size=3, padding=1, stride=1)
+
+    @staticmethod
+    def _check_iterations(num_iter):
+        if isinstance(num_iter, bool) or not isinstance(num_iter, int) or num_iter < 0:
+            raise ValueError('num_iter must be a nonnegative integer.')
 
     def build_order_masks(self, img):
-        # 创建行和列索引的张量，并直接放在目标设备上
-        bs, _, h, w = img.shape
-        rows = torch.arange(h, device=self.device).view(-1, 1)
-        cols = torch.arange(w, device=self.device).view(1, -1)
-
-        # 计算行列的模2结果
-        rows_mod = rows % 2
-        cols_mod = cols % 2
-
-        # 一次性生成所有掩码（布尔张量）
-        mask00 = (rows_mod == 0) & (cols_mod == 0)  # 00
-        mask01 = (rows_mod == 0) & (cols_mod == 1)  # 01
-        mask10 = (rows_mod == 1) & (cols_mod == 0)  # 10
-        mask11 = (rows_mod == 1) & (cols_mod == 1)  # 11
-
-        # 转换为浮点张量并添加批次/通道维度
-        order_mask = torch.stack((
-            mask11.float().unsqueeze(0).unsqueeze(0),
-            mask01.float().unsqueeze(0).unsqueeze(0),
-            mask10.float().unsqueeze(0).unsqueeze(0),
-            mask00.float().unsqueeze(0).unsqueeze(0)
-        ))
-
-        return order_mask.expand(4, bs, 1, h, w)
+        """Compatibility helper; do not pin masks to constructor's device."""
+        batch, _, height, width = img.shape
+        rows = torch.arange(height, device=img.device).view(-1, 1)
+        cols = torch.arange(width, device=img.device).view(1, -1)
+        masks = [((rows % 2 == r) & (cols % 2 == c))
+                 for r, c in self._subfields]
+        return torch.stack(masks).to(img.dtype)[:, None, None].expand(
+            4, batch, 1, height, width)
 
     def patchify(self, image):
-        B, C, H, W = image.shape
-        image_patch = self.unfold(image.float())  # divide the image into patches via sliding window
-        # image patch, shape [B,C*9,H*W]
-        image_patch = image_patch.permute(0, 2, 1).reshape(B * H * W, C, 3, 3)  # B, H*W, C*9
+        """Return B*H*W,C,3,3 patches, retaining double precision."""
+        batch, channels, height, width = image.shape
+        if image.dtype in (torch.float16, torch.bfloat16):
+            image = image.float()
+        patches = self.unfold(image)
+        return patches.transpose(1, 2).reshape(batch * height * width,
+                                               channels, 3, 3)
 
-        return image_patch
+    def _geodesic_masks(self, ring, background_binary=None):
+        # Background is the complement of foreground > threshold, including ties.
+        if background_binary is None:
+            background_binary = tuple(value >= 1.0 - self.threshold for value in ring)
+        north, east, south, west = (background_binary[i] for i in (1, 3, 5, 7))
+        # A geodesic member must itself be background and be reachable.
+        reachable = (north | west, north, north | east, east,
+                     south | east, south, south | west, west)
+        return tuple(bit & path for bit, path in zip(background_binary, reachable))
 
     def build_n2(self, pattern):
-        """构建批量N2邻域矩阵
-        Args:
-            pattern: 输入张量，形状为 [B, N, H, W] (此处 B=4, N=500, H=3, W=3)
-        Returns:
-            n2: 输出的邻域矩阵，形状同输入，dtype=torch.uint8
+        if pattern.shape[-2:] != (3, 3):
+            raise ValueError('build_n2 expects 3x3 patches.')
+        ring = tuple(pattern[..., r, c] for r, c in self._ring_positions)
+        nw, n, ne, e, se, s, sw, w = self._geodesic_masks(ring)
+        zero = torch.zeros_like(n)
+        return torch.stack((nw, n, ne, w, zero, e, sw, s, se), dim=-1).reshape(
+            pattern.shape).to(torch.uint8)
+
+    def _simple_score(self, ring, slope, tau, sigma, background_binary=None):
+        if background_binary is None:
+            background_binary = tuple(value >= 1.0 - self.threshold for value in ring)
+        masks = self._geodesic_masks(ring, background_binary)
+        # u_m=m*(1-u). Vectorize all eight edges in a single sigmoid/reduction.
+        mask = torch.stack(masks, dim=0)
+        values = torch.stack(ring, dim=0) * mask
+        magnitude = (torch.roll(values, shifts=-1, dims=0) - values).abs()
+        crossing = torch.sigmoid((magnitude - tau) * slope).sum(dim=0)
+        score = torch.exp(-((0.5 * crossing - 1.0) ** 2) / (2.0 * sigma ** 2))
+        if self.topology_guard:
+            exact_crossing = (mask != torch.roll(mask, shifts=-1, dims=0)).sum(dim=0)
+            score = score * (exact_crossing == 2).to(score.dtype)
+        return score
+
+    def one_process_diff(self, img, alpha=None, t=None, k=None):
+        """Process background-probability patches; alpha is the direct paper slope.
+
+        ``t`` and ``k`` retain their existing names for tau and sigma.
         """
-        # 初始化输出张量（全零）
-        n2 = torch.zeros_like(pattern, dtype=torch.uint8)
+        if img.shape[-2:] != (3, 3):
+            raise ValueError('one_process_diff expects 3x3 patches.')
+        ring = tuple(img[..., r, c] for r, c in self._ring_positions)
+        return self._simple_score(ring,
+                                  self.alpha if alpha is None else alpha,
+                                  self.tau if t is None else t,
+                                  self.sigma if k is None else k)
 
-        # 上边界：检查每个模式的(0,1)位置
-        top_mask = pattern[..., 0:1, 1:2] > 0.5  # 形状: [B, N, 1, 1]
-        n2[..., 0:1, :] = top_mask.expand_as(n2[..., 0:1, :])  # 扩展并赋值第一行
+    @staticmethod
+    def _neighbors(padded, height, width, row=0, col=0, stride=1):
+        return tuple(padded[..., row + r:height + r:stride,
+                            col + c:width + c:stride]
+                     for r, c in SimplepointLayer._ring_positions)
 
-        # 下边界：检查每个模式的(2,1)位置
-        bottom_mask = pattern[..., 2:3, 1:2] > 0.5
-        n2[..., 2:3, :] = bottom_mask.expand_as(n2[..., 2:3, :])  # 扩展并赋值最后一行
-
-        # 左边界：检查每个模式的(1,0)位置
-        left_mask = pattern[..., 1:2, 0:1] > 0.5
-        n2[..., :, 0:1] = left_mask.expand_as(n2[..., :, 0:1])  # 扩展并赋值第一列
-
-        # 右边界：检查每个模式的(1,2)位置
-        right_mask = pattern[..., 1:2, 2:3] > 0.5
-        n2[..., :, 2:3] = right_mask.expand_as(n2[..., :, 2:3])  # 扩展并赋值最后一列
-
-        return n2
-
-    def one_process_diff(self, img, alpha, t, k):
-        """
-        Args:
-            img: 输入张量，形状为 (bs, c, h, w) 其中 h=w=3
-            alpha, t, k: 标量参数
-        Returns:
-            处理后的张量，形状为 (bs, c)
-        """
-        bs, c, h, w = img.shape
-
-        # 步骤1: 构建N2邻域矩阵
-        mask = self.build_n2(img)  # 形状 (bs, c, 3, 3)
-        # mask = 1
-
-        # 步骤2: 应用mask并重塑张量
-        x4 = (mask * img).reshape(bs * c, h * w)  # 形状 (bs*c, 9)
-
-        # 步骤3: 应用排列和复制操作
-        perm = [0, 1, 2, 5, 8, 7, 6, 3, 4]
-        x4 = x4[:, perm]  # 应用排列
-        x4[:, 8] = x4[:, 0]
-
-        # 步骤4: 计算差分结果 (向量化)
-        result4 = x4[:, 1:] - x4[:, :-1]  # 形状 (bs*c, 8)
-
-        # 步骤5: 向量化条件覆盖 (避免循环)
-        # 条件1: (x4[:, i] < 0.5) & (x4[:, i+1] >= 0.5)
-        mask1 = (x4[:, :8] <= 0.5) & (x4[:, 1:] > 0.5)
-        # 条件2: (x4[:, i] >= 0.5) & (x4[:, i+1] < 0.5)
-        mask2 = (x4[:, :8] > 0.5) & (x4[:, 1:] <= 0.5)
-
-        # 应用条件覆盖
-        result4[mask1] = 1
-        result4[mask2] = -1
-
-        # 步骤6: 应用sigmoid变换和阈值处理
-        result4 = torch.sigmoid((torch.abs(result4) - t) * (alpha ** 2))
-
-        # 步骤7: 求和并处理零值 (向量化)
-        result4_sum = result4.sum(dim=1)/2.0  # 形状 (bs*c,)
-
-        # 步骤8: 应用最终变换
-        result = torch.exp(-(result4_sum - 1) ** 2 / (2 * k ** 2))  # result=1 is simple point
-
-        # 重塑回原始batch和通道维度
-        return result.reshape(bs, c)  # 形状 (bs, c)
+    def _nonendpoints(self, neighbors):
+        count = torch.zeros_like(neighbors[0])
+        for neighbor in neighbors:
+            count = count + (neighbor > self.threshold).to(count.dtype)
+        return (count > 1).to(count.dtype)
 
     def is_edgepoint(self, img):
-        # 二值化
-        binary_img = (img >= 0.5).float()
+        # Historical name: returns ONE for a NON-endpoint, as before.
+        padded = F.pad(img, (1, 1, 1, 1), value=0)
+        return self._nonendpoints(self._neighbors(padded, *img.shape[-2:]))
 
-        # 创建卷积核
-        kernel = torch.tensor([
-            [[[1.0, 1.0, 1.0],
-              [1.0, 0.0, 1.0],
-              [1.0, 1.0, 1.0]]]
-        ], device=img.device)  # 形状: (1, 1, 3, 3)
-
-        # # 创建卷积核
-        # kernel = torch.tensor([
-        #     [[[0.0, 1.0, 0.0],
-        #       [1.0, 0.0, 1.0],
-        #       [0.0, 1.0, 0.0]]]
-        # ], device=img.device)  # 形状: (1, 1, 3, 3)
-
-        sum_neighbors = F.conv2d(binary_img, kernel, padding=1)
-
-        mask_edge = 1 - F.hardtanh(-(sum_neighbors - 2), min_val=0, max_val=1)
-
-        return mask_edge
-
-    def forward(self, img):
-        B, C, H, W = img.shape
-        u = img.clone()
-
-        for i in range(self.num_iter):
-
-            u_edge = u.view(B*C,1,H,W)
-            m_edge = self.is_edgepoint(u_edge)
-
-            for j in range(4):
-                if self.num_class == 1:
-                    pick = self.build_order_masks(u)[j]
-                    u_unfold = self.patchify(u)
-                    a = self.one_process_diff(1.0 - u_unfold, alpha=4, t=0.5, k=0.2).reshape(B, H, W, 1).permute(0, 3,
-                                                                                                                 1, 2)
-                    u = (1 - pick * a * m_edge) * u
-
-                else:
-                    u1 = u.view(B*C,1,H,W)
-                    pick = self.build_order_masks(u1)[j]
-                    u_unfold = self.patchify(u1)
-                    a = self.one_process_diff(1.0 - u_unfold, alpha=4, t=0.5, k=0.2).reshape(B*C, H, W, 1).permute(0, 3,
-                                                                                                                 1, 2)
-                    u1 = (1 - pick * a * m_edge) * u1
-                    u = u1.view(B,C,H,W)
-                    u[:,0,...] = 1 - u[:, 1:C, ...].sum(dim=1)
-
+    def forward(self, img, num_iter=None):
+        if img.ndim != 4 or not img.is_floating_point():
+            raise ValueError('CSP expects a floating-point BCHW probability tensor.')
+        if img.shape[1] != self.num_class:
+            raise ValueError('Input channels must match num_classes.')
+        height, width = img.shape[-2:]
+        if height < 1 or width < 1:
+            raise ValueError('Spatial dimensions must be nonempty.')
+        iterations = self.num_iter if num_iter is None else num_iter
+        self._check_iterations(iterations)
+        work = img.float() if img.dtype in (torch.float16, torch.bfloat16) else img
+        if iterations == 0:
+            return work
+        # Background reconstruction cannot affect independent foreground channels.
+        u = work if self.num_class == 1 else work[:, 1:]
+        for _ in range(iterations):
+            outer_nonendpoints = (None if self.recheck_endpoints
+                                  else self.is_edgepoint(u))
+            for row, col in self._subfields:
+                if row >= height or col >= width:
+                    continue
+                # Process only the active subfield, avoiding full-image Unfold.
+                padded = F.pad(u, (1, 1, 1, 1), value=0)
+                neighbors = self._neighbors(padded, height, width, row, col, 2)
+                background = tuple(1.0 - neighbor for neighbor in neighbors)
+                # Compare raw foreground values: 1-u can round onto 1-threshold.
+                background_binary = tuple(neighbor <= self.threshold for neighbor in neighbors)
+                score = self._simple_score(background, self.alpha,
+                                           self.tau, self.sigma, background_binary)
+                eligible = (self._nonendpoints(neighbors) if self.recheck_endpoints
+                            else outer_nonendpoints[..., row::2, col::2])
+                updated = u[..., row::2, col::2] * (1.0 - eligible * score)
+                next_u = u.clone()
+                next_u[..., row::2, col::2] = updated
+                u = next_u
+        if self.num_class > 1:
+            u = torch.cat((1.0 - u.sum(dim=1, keepdim=True), u), dim=1)
         return u
 
 
@@ -238,6 +246,14 @@ class MorphLayer(nn.Module):
 
             erode = -torch.logsumexp(-unfolded * (self.beta ** 2), dim=-1) / (self.beta ** 2)
 
+            # # 计算 Softmax 权重
+            # weights = F.softmax(-unfolded * (self.beta ** 2), dim=-1)
+            #
+            # # 加权求和
+            # pooled = (unfolded * weights).sum(dim=-1)
+            # entropy = (weights * torch.log(weights)).sum(dim=-1)
+            #
+            # erode = pooled + entropy / (self.beta ** 2)
         else:
             erode = -self.trans(-unary)
 
@@ -249,6 +265,14 @@ class MorphLayer(nn.Module):
 
             dilate = torch.logsumexp(unfolded * (self.beta ** 2), dim=-1) / (self.beta ** 2)
 
+            # # 计算 Softmax 权重
+            # weights = F.softmax(unfolded * (self.alpha ** 2), dim=-1)
+            #
+            # # 加权求和
+            # pooled = (unfolded * weights).sum(dim=-1)
+            # entropy = (weights * torch.log(weights)).sum(dim=-1)
+            #
+            # dilate = pooled - entropy / (self.alpha ** 2)
         else:
             dilate = self.trans(unary)
 
@@ -273,6 +297,8 @@ class MorphLayer(nn.Module):
             skel[:, 0, ...] = 1 - skel[:, 1:self.c, ...].sum(dim=1)
 
         return skel
+
+
 
 class skel_be(torch.nn.Module):
     """
